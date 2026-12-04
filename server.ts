@@ -3,7 +3,7 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI, Type, ThinkingLevel, type GenerateContentParameters } from '@google/genai';
 import type {
   AgentMessage,
   CareerAnalysisResult,
@@ -15,11 +15,22 @@ import type {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT || 3000);
-const PRIMARY_MODEL_ID = 'gemini-4-hydrogen';
-const FALLBACK_MODEL_ID = 'gemini-3.1-flash-lite';
+export const PORT = Number(process.env.PORT || 3000);
+export const PRIMARY_MODEL_ID = 'gemini-4-hydrogen';
+export const FALLBACK_MODEL_ID = 'gemini-3.1-flash-lite';
 
-function getGeminiClient(): GoogleGenAI {
+export interface GeminiClientLike {
+  models: {
+    generateContent: (params: GenerateContentParameters) => Promise<{ text?: string }>;
+  };
+}
+
+export interface ApiAppOptions {
+  getAiClient?: () => GeminiClientLike;
+  fallbackDelayMs?: number;
+}
+
+export function getGeminiClient(): GeminiClientLike {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     const err = new Error(
@@ -40,12 +51,12 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
-function sanitizeText(value: unknown, maxLen = 400): string {
+export function sanitizeText(value: unknown, maxLen = 400): string {
   if (typeof value !== 'string') return '';
   return value.trim().slice(0, maxLen);
 }
 
-function sanitizeStringArray(value: unknown, maxItems = 15, maxLen = 80): string[] {
+export function sanitizeStringArray(value: unknown, maxItems = 15, maxLen = 80): string[] {
   if (!Array.isArray(value)) return [];
   return value
     .map((item) => sanitizeText(item, maxLen))
@@ -53,7 +64,7 @@ function sanitizeStringArray(value: unknown, maxItems = 15, maxLen = 80): string
     .slice(0, maxItems);
 }
 
-function validateStudentProfile(raw: unknown): StudentProfile | null {
+export function validateStudentProfile(raw: unknown): StudentProfile | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
 
@@ -101,13 +112,13 @@ function validateStudentProfile(raw: unknown): StudentProfile | null {
   };
 }
 
-function clampScore(value: unknown, fallback = 50): number {
+export function clampScore(value: unknown, fallback = 50): number {
   const num = Number(value);
   if (!Number.isFinite(num)) return fallback;
   return Math.max(0, Math.min(100, Math.round(num)));
 }
 
-function extractReadableErrorMessage(rawMessage: string): string {
+export function extractReadableErrorMessage(rawMessage: string): string {
   const trimmed = rawMessage.trim();
   if (trimmed.startsWith('{')) {
     try {
@@ -121,13 +132,20 @@ function extractReadableErrorMessage(rawMessage: string): string {
   return trimmed;
 }
 
-function parseGeminiError(error: unknown): { status: number; code: string; message: string } {
+export function parseGeminiError(error: unknown): { status: number; code: string; message: string } {
   const errObj = error as { status?: number; statusCode?: number; code?: string; message?: string };
   const rawMsg = errObj?.message || 'Could not reach the AI service right now.';
   const cleanMsg = extractReadableErrorMessage(rawMsg);
 
   if (errObj?.code === 'API_KEY_MISSING') {
     return { status: 503, code: 'API_KEY_MISSING', message: cleanMsg };
+  }
+  if (errObj?.code === 'INVALID_AI_RESPONSE') {
+    return {
+      status: 502,
+      code: 'INVALID_AI_RESPONSE',
+      message: cleanMsg || 'The AI service sent back an incomplete answer. Please try again.',
+    };
   }
   if (
     rawMsg.includes('API_KEY_INVALID') ||
@@ -174,13 +192,14 @@ function parseGeminiError(error: unknown): { status: number; code: string; messa
   };
 }
 
-function isTransientError(error: unknown): boolean {
+export function isTransientError(error: unknown): boolean {
   const parsed = parseGeminiError(error);
   return parsed.status === 503 || parsed.status === 429 || parsed.status === 502;
 }
 
-async function generateWithResilience<T>(
-  runner: (modelId: string, configExtra: { thinkingConfig?: { thinkingLevel: ThinkingLevel }; abortSignal: AbortSignal }) => Promise<T>
+export async function generateWithResilience<T>(
+  runner: (modelId: string, configExtra: { thinkingConfig?: { thinkingLevel: ThinkingLevel }; abortSignal: AbortSignal }) => Promise<T>,
+  fallbackDelayMs = 750
 ): Promise<{ data: T; modelUsed: string }> {
   // Try primary model (gemini-4-hydrogen) with an 18s timeout; if busy/stalled, fall back immediately
   try {
@@ -209,11 +228,34 @@ async function generateWithResilience<T>(
       if (!isTransientError(fallbackErr) || attempt === 2) {
         throw fallbackErr;
       }
-      await new Promise((resolve) => setTimeout(resolve, 750));
+      if (fallbackDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, fallbackDelayMs));
+      }
     }
   }
 
   throw new Error('The AI service is temporarily busy. Please try again in a moment.');
+}
+
+function createInvalidAiResponseError(message: string): Error {
+  const err = new Error(message);
+  (err as Error & { code?: string }).code = 'INVALID_AI_RESPONSE';
+  return err;
+}
+
+function parseJsonObjectSafe(rawText: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(rawText) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw createInvalidAiResponseError('The AI service sent back an unexpected answer format. Please try again.');
+    }
+    return parsed as Record<string, unknown>;
+  } catch (err) {
+    if ((err as { code?: string })?.code === 'INVALID_AI_RESPONSE') {
+      throw err;
+    }
+    throw createInvalidAiResponseError('The AI service sent back an unreadable response. Please try again.');
+  }
 }
 
 const analysisResponseSchema = {
@@ -457,7 +499,9 @@ const nextMoveResponseSchema = {
   required: ['updatedReadinessScore', 'updatedBreakdown', 'adjustedSkillLevels', 'nextBestMove'],
 };
 
-async function startServer() {
+export function createApiApp(options: ApiAppOptions = {}) {
+  const getAiClient = options.getAiClient || getGeminiClient;
+  const fallbackDelayMs = options.fallbackDelayMs ?? 750;
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
@@ -483,7 +527,7 @@ async function startServer() {
     }
 
     try {
-      const ai = getGeminiClient();
+      const ai = getAiClient();
       const prompt = `You are a friendly, helpful teacher and career mentor talking directly to a college student in SIMPLE, CLEAR, EVERYDAY ENGLISH.
 Avoid complicated corporate or technical jargon. Use short, clear sentences.
 Instead of saying "Your technical competency requires further development", say things like "You are off to a good start, and learning backend basics next will help a lot."
@@ -520,49 +564,81 @@ RULES FOR YOUR OUTPUT:
 7. projects: Exactly 3 doable projects (one "Beginner", one "Intermediate", one "Stretch") that help practice their missing skills. Write simple step-by-step implementationSteps (4 steps each) and clear githubShowcaseGuide (repoName in lowercase-with-dashes, 3 simple readmeHighlights, easy demoIdea, and recruiterHook explaining why companies like this project).
 8. nextBestMove: One clear, small next step ${profile.name} can do right now. actionType must be "Learn", "Build", "Showcase", or "Review". targetTab must be "overview", "learn", "build", or "agent".`;
 
-      const { data: response } = await generateWithResilience((modelId, configExtra) =>
-        ai.models.generateContent({
-          model: modelId,
-          contents: prompt + '\nKeep each daily practicalExercise concise (1 short sentence under 18 words) so the plan loads fast.',
-          config: {
-            systemInstruction:
-              'You are CareerOS, a friendly teacher and personal career guide for college students. Always explain things in simple, everyday English with short sentences and small practical steps. Return valid JSON matching the schema.',
-            responseMimeType: 'application/json',
-            responseSchema: analysisResponseSchema,
-            ...configExtra,
-          },
-        })
+      const { data: response } = await generateWithResilience(
+        (modelId, configExtra) =>
+          ai.models.generateContent({
+            model: modelId,
+            contents: prompt + '\nKeep each daily practicalExercise concise (1 short sentence under 18 words) so the plan loads fast.',
+            config: {
+              systemInstruction:
+                'You are CareerOS, a friendly teacher and personal career guide for college students. Always explain things in simple, everyday English with short sentences and small practical steps. Return valid JSON matching the schema.',
+              responseMimeType: 'application/json',
+              responseSchema: analysisResponseSchema,
+              ...configExtra,
+            },
+          }),
+        fallbackDelayMs
       );
 
       const rawText = (response.text ?? '').trim();
       if (!rawText) {
-        throw new Error('The AI service sent back an empty reply. Please try again.');
+        throw createInvalidAiResponseError('The AI service sent back an empty reply. Please try again.');
       }
 
-      const parsed = JSON.parse(rawText) as Omit<CareerAnalysisResult, 'source' | 'generatedAt'>;
+      const rawObj = parseJsonObjectSafe(rawText);
+      const parsed = rawObj as unknown as Omit<CareerAnalysisResult, 'source' | 'generatedAt'>;
+      if (
+        !Array.isArray(parsed.careerPaths) ||
+        parsed.careerPaths.length === 0 ||
+        !Array.isArray(parsed.skillGaps) ||
+        !Array.isArray(parsed.roadmapTasks)
+      ) {
+        throw createInvalidAiResponseError(
+          'The AI service sent back an incomplete career plan. Please try again.'
+        );
+      }
       const nowIso = new Date().toISOString();
 
       const result: CareerAnalysisResult = {
         ...parsed,
+        profileDigest: parsed.profileDigest || `${profile.year} ${profile.branch} student aiming for ${profile.preferredCareer}`,
+        currentAbilitySummary:
+          parsed.currentAbilitySummary || 'You are building your core skills step by step.',
         readinessScore: clampScore(parsed.readinessScore, 45),
         readinessBreakdown: {
           technicalDepth: clampScore(parsed.readinessBreakdown?.technicalDepth, 45),
           practicalBuild: clampScore(parsed.readinessBreakdown?.practicalBuild, 40),
           marketAlignment: clampScore(parsed.readinessBreakdown?.marketAlignment, 45),
         },
-        careerPaths: (parsed.careerPaths || []).slice(0, 3).map((cp) => ({
+        careerPaths: parsed.careerPaths.slice(0, 3).map((cp) => ({
           ...cp,
           matchScore: clampScore(cp.matchScore, 75),
+          targetRoles: Array.isArray(cp.targetRoles) ? cp.targetRoles : [],
         })),
-        skillGaps: (parsed.skillGaps || []).slice(0, 8).map((sg) => ({
+        skillGaps: parsed.skillGaps.slice(0, 8).map((sg) => ({
           ...sg,
           currentLevel: clampScore(sg.currentLevel, 25),
           requiredLevel: clampScore(sg.requiredLevel, 75),
         })),
+        learningPriorities: Array.isArray(parsed.learningPriorities) ? parsed.learningPriorities : [],
+        weeklyMilestones: Array.isArray(parsed.weeklyMilestones) ? parsed.weeklyMilestones : [],
+        roadmapTasks: parsed.roadmapTasks,
+        projects: Array.isArray(parsed.projects) ? parsed.projects : [],
         source: 'gemini',
         generatedAt: nowIso,
         nextBestMove: {
-          ...parsed.nextBestMove,
+          title: parsed.nextBestMove?.title || 'Start Day 1 of your learning plan',
+          actionType: parsed.nextBestMove?.actionType || 'Learn',
+          rationale:
+            parsed.nextBestMove?.rationale || 'Starting small today builds steady momentum.',
+          concreteStep:
+            parsed.nextBestMove?.concreteStep || 'Open My 30-Day Learning Plan and complete Day 1.',
+          expectedImpact:
+            parsed.nextBestMove?.expectedImpact || 'Improves your core skills for your goal.',
+          estimatedTime: parsed.nextBestMove?.estimatedTime || '1 hour',
+          targetTab: parsed.nextBestMove?.targetTab || 'learn',
+          readinessGainEstimate: clampScore(parsed.nextBestMove?.readinessGainEstimate, 5),
+          triggerContext: parsed.nextBestMove?.triggerContext || 'New CareerOS plan · 0/30 days done',
           generatedAt: nowIso,
         },
       };
@@ -599,7 +675,7 @@ RULES FOR YOUR OUTPUT:
     }
 
     try {
-      const ai = getGeminiClient();
+      const ai = getAiClient();
       const boundedTasks = analysis.roadmapTasks.slice(0, 35);
       const boundedGaps = (analysis.skillGaps || []).slice(0, 10);
       const boundedProjects = (analysis.projects || []).slice(0, 5);
@@ -636,44 +712,54 @@ INSTRUCTIONS:
 5. Set triggerContext simply, like "${completedTasks.length}/30 days done · ${Object.values(projectStatuses).filter((s) => s === 'Shipped').length} projects finished".
 6. actionType must be "Learn", "Build", "Showcase", or "Review". targetTab must be "overview", "learn", "build", or "agent".`;
 
-      const { data: response } = await generateWithResilience((modelId, configExtra) =>
-        ai.models.generateContent({
-          model: modelId,
-          contents: prompt,
-          config: {
-            systemInstruction:
-              'You are a friendly teacher inside CareerOS. Update readiness scores and recommend the single best next small step in simple, clear English.',
-            responseMimeType: 'application/json',
-            responseSchema: nextMoveResponseSchema,
-            ...configExtra,
-          },
-        })
+      const { data: response } = await generateWithResilience(
+        (modelId, configExtra) =>
+          ai.models.generateContent({
+            model: modelId,
+            contents: prompt,
+            config: {
+              systemInstruction:
+                'You are a friendly teacher inside CareerOS. Update readiness scores and recommend the single best next small step in simple, clear English.',
+              responseMimeType: 'application/json',
+              responseSchema: nextMoveResponseSchema,
+              ...configExtra,
+            },
+          }),
+        fallbackDelayMs
       );
 
       const rawText = (response.text ?? '').trim();
       if (!rawText) {
-        throw new Error('The AI service sent back an empty reply. Please try again.');
+        throw createInvalidAiResponseError('The AI service sent back an empty reply. Please try again.');
       }
 
-      const parsed = JSON.parse(rawText) as {
-        updatedReadinessScore: number;
-        updatedBreakdown: { technicalDepth: number; practicalBuild: number; marketAlignment: number };
-        adjustedSkillLevels: Array<{ skill: string; currentLevel: number }>;
-        nextBestMove: Omit<NextBestMove, 'generatedAt'>;
+      const parsed = parseJsonObjectSafe(rawText) as {
+        updatedReadinessScore?: number;
+        updatedBreakdown?: { technicalDepth?: number; practicalBuild?: number; marketAlignment?: number };
+        adjustedSkillLevels?: Array<{ skill: string; currentLevel: number }>;
+        nextBestMove?: Omit<NextBestMove, 'generatedAt'>;
       };
+
+      if (!parsed.nextBestMove || typeof parsed.nextBestMove !== 'object') {
+        throw createInvalidAiResponseError(
+          'The AI service sent back an incomplete update. Please try again.'
+        );
+      }
 
       const nowIso = new Date().toISOString();
       res.json({
         updatedReadinessScore: clampScore(parsed.updatedReadinessScore, analysis.readinessScore),
         updatedBreakdown: {
-          technicalDepth: clampScore(parsed.updatedBreakdown?.technicalDepth, analysis.readinessBreakdown.technicalDepth),
-          practicalBuild: clampScore(parsed.updatedBreakdown?.practicalBuild, analysis.readinessBreakdown.practicalBuild),
-          marketAlignment: clampScore(parsed.updatedBreakdown?.marketAlignment, analysis.readinessBreakdown.marketAlignment),
+          technicalDepth: clampScore(parsed.updatedBreakdown?.technicalDepth, analysis.readinessBreakdown?.technicalDepth ?? 50),
+          practicalBuild: clampScore(parsed.updatedBreakdown?.practicalBuild, analysis.readinessBreakdown?.practicalBuild ?? 45),
+          marketAlignment: clampScore(parsed.updatedBreakdown?.marketAlignment, analysis.readinessBreakdown?.marketAlignment ?? 50),
         },
-        adjustedSkillLevels: (parsed.adjustedSkillLevels || []).map((item) => ({
-          skill: item.skill,
-          currentLevel: clampScore(item.currentLevel, 30),
-        })),
+        adjustedSkillLevels: Array.isArray(parsed.adjustedSkillLevels)
+          ? parsed.adjustedSkillLevels.map((item) => ({
+              skill: item.skill,
+              currentLevel: clampScore(item.currentLevel, 30),
+            }))
+          : [],
         nextBestMove: {
           ...parsed.nextBestMove,
           generatedAt: nowIso,
@@ -714,7 +800,7 @@ INSTRUCTIONS:
     }
 
     try {
-      const ai = getGeminiClient();
+      const ai = getAiClient();
       const boundedTasks = analysis.roadmapTasks.slice(0, 35);
       const boundedGaps = (analysis.skillGaps || []).slice(0, 10);
       const boundedProjects = (analysis.projects || []).slice(0, 5);
@@ -761,20 +847,22 @@ HOW TO REPLY:
         },
       ];
 
-      const { data: response } = await generateWithResilience((modelId, configExtra) =>
-        ai.models.generateContent({
-          model: modelId,
-          contents,
-          config: {
-            systemInstruction: systemContext,
-            ...configExtra,
-          },
-        })
+      const { data: response } = await generateWithResilience(
+        (modelId, configExtra) =>
+          ai.models.generateContent({
+            model: modelId,
+            contents,
+            config: {
+              systemInstruction: systemContext,
+              ...configExtra,
+            },
+          }),
+        fallbackDelayMs
       );
 
       const reply = (response.text ?? '').trim();
       if (!reply) {
-        throw new Error('The AI guide sent back an empty reply. Please try asking again.');
+        throw createInvalidAiResponseError('The AI guide sent back an empty reply. Please try asking again.');
       }
 
       res.json({
@@ -791,6 +879,12 @@ HOW TO REPLY:
     }
   });
 
+  return app;
+}
+
+export async function startServer() {
+  const app = createApiApp();
+
   if (process.env.NODE_ENV === 'production' && fs.existsSync(path.join(__dirname, 'dist', 'index.html'))) {
     const distDir = path.join(__dirname, 'dist');
     app.use(express.static(distDir));
@@ -806,12 +900,18 @@ HOW TO REPLY:
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  return app.listen(PORT, '0.0.0.0', () => {
     console.log(`CareerOS server listening on http://0.0.0.0:${PORT}`);
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start CareerOS server:', err);
-  process.exit(1);
-});
+const isDirectExecution =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isDirectExecution && process.env.NODE_ENV !== 'test') {
+  startServer().catch((err) => {
+    console.error('Failed to start CareerOS server:', err);
+    process.exit(1);
+  });
+}

@@ -733,6 +733,7 @@ export function DiscoveryAssessment({
 
             {step < 4 ? (
               <button
+                key="next-step-btn"
                 type="button"
                 onClick={handleNext}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white transition-colors"
@@ -742,6 +743,7 @@ export function DiscoveryAssessment({
               </button>
             ) : (
               <button
+                key="submit-career-btn"
                 type="submit"
                 disabled={isAnalyzing}
                 className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-gradient-to-r from-violet-600 to-cyan-500 hover:from-violet-500 hover:to-cyan-400 disabled:opacity-60 text-xs font-semibold text-white transition-all whitespace-nowrap"
